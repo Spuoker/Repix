@@ -24,7 +24,7 @@ offer to install it as an app, on a phone too, and then it works offline.
 **From disk:** download `repix.html` and double-click it. That's it.
 
 Nothing to install, no server, no account, no internet. It is one page of
-about 825 KB with everything inside: the computing core (WebAssembly,
+about 835 KB with everything inside: the computing core (WebAssembly,
 ~126 KB) and the font. On Android, open the file right from the phone; an
 iPhone won't run a saved page, so use the web link there.
 

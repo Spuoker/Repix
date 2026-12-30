@@ -26,6 +26,7 @@
 // number never differs, and the result is the one of three.
 
 const memory = @import("memory.zig");
+const std = @import("std");
 
 // Provided by the page: called after each finished row of cells, so the
 // result can be drawn while it is being computed.
@@ -380,22 +381,9 @@ fn keyTone(key: u32) f64 {
     return toneOf(k / 1024, k % 1024);
 }
 
-/// Median of the first n values of med_buf (insertion sort in place).
-fn median(n: usize) f64 {
-    if (n == 0) return 0;
-    var a: usize = 1;
-    while (a < n) : (a += 1) {
-        const v = med_buf[a];
-        var b = a;
-        while (b > 0 and med_buf[b - 1] > v) : (b -= 1) med_buf[b] = med_buf[b - 1];
-        med_buf[b] = v;
-    }
-    return med_buf[n / 2];
-}
-
-/// The same middle value as median(), found by selection, not by sorting:
-/// linear on average, where a sort of a big cell is quadratic. The order of
-/// med_buf is left scrambled.
+/// Median of the first n values of med_buf, found by selection, not by
+/// sorting: linear on average, where a sort of a big cell is quadratic. The
+/// order of med_buf is left scrambled.
 fn middle(n: usize) f64 {
     if (n == 0) return 0;
     const k = n / 2;
@@ -420,6 +408,118 @@ fn middle(n: usize) f64 {
         if (k <= j) hi = j else if (k >= i) lo = i else break;
     }
     return med_buf[k];
+}
+
+/// The first n values of med_buf in order. A few are put in place one by one;
+/// many are sorted, or a big cell would cost the square of its pixels.
+fn inOrder(n: usize) void {
+    if (n > FEW) return std.mem.sort(f64, med_buf[0..n], {}, std.sort.asc(f64));
+    var a: usize = 1;
+    while (a < n) : (a += 1) {
+        const v = med_buf[a];
+        var b = a;
+        while (b > 0 and med_buf[b - 1] > v) : (b -= 1) med_buf[b] = med_buf[b - 1];
+        med_buf[b] = v;
+    }
+}
+
+// THE TWO MOST DISTANT PIXELS OF A CELL, exactly, without asking every pair.
+//   A color is asked once, however many pixels hold it: a cell of clean art
+// is a color or two. And where the colors are many (a photograph, grain), a
+// pair is asked only if it CAN be the farthest: two colors are no farther
+// apart than their distances from one middle point put together. So they are
+// taken from the outermost in, and the search ends where even the sum is less
+// than the pair already found.
+//   Of equally distant pairs the first in the order of the pixels wins — the
+// very pair a search through all of them would keep.
+const FEW: usize = 48; // up to so many, all pairs cost less than the arranging
+const RINGS: usize = 1024; // rings about the middle point, a quarter of a unit each
+var shades: [MAX_WINDOW]u32 = undefined; // the first pixel of each color (its place in own)
+var ringed: [MAX_WINDOW]u32 = undefined; // the same by ring, the outermost first (places in shades)
+var ring: [MAX_WINDOW]u16 = undefined;
+var seen_at: [1 << 18]u32 = undefined; // colors met: place in shades + 1
+const Far = struct { a: usize = 0, b: usize = 0, d: f64 = -1 };
+
+fn farthest(kn: usize) Far {
+    var far: Far = .{};
+    var n: usize = 0;
+    if (kn > FEW) {
+        var cap: usize = 64;
+        while (cap < kn * 2) cap *= 2;
+        @memset(seen_at[0..cap], 0);
+        var p: usize = 0;
+        while (p < kn) : (p += 1) {
+            const o = @as(usize, own[p]) * CH;
+            const key = @as(u32, @intFromFloat(color[o])) | (@as(u32, @intFromFloat(color[o + 1])) << 8) |
+                (@as(u32, @intFromFloat(color[o + 2])) << 16) | (@as(u32, @intFromFloat(color[o + 3])) << 24);
+            var h = @as(usize, (key *% 2654435761) >> 14) & (cap - 1);
+            while (seen_at[h] != 0) : (h = (h + 1) & (cap - 1)) {
+                if (dist2(&color, @as(usize, own[p]), &color, @as(usize, own[shades[seen_at[h] - 1]])) == 0) break;
+            }
+            if (seen_at[h] != 0) continue;
+            shades[n] = @intCast(p);
+            n += 1;
+            seen_at[h] = @intCast(n);
+        }
+    } else {
+        while (n < kn) : (n += 1) shades[n] = @intCast(n);
+    }
+    if (n <= FEW) {
+        var a: usize = 0;
+        while (a < n) : (a += 1) {
+            var b: usize = a + 1;
+            while (b < n) : (b += 1) {
+                const d = dist2(&color, @as(usize, own[shades[a]]), &color, @as(usize, own[shades[b]]));
+                if (d > far.d) far = .{ .a = shades[a], .b = shades[b], .d = d };
+            }
+        }
+        return far;
+    }
+    // the middle point: that of the box the colors fill
+    var mid: [CH]f64 = undefined;
+    for (&mid, 0..) |*v, ch| {
+        var lo: f64 = 255;
+        var hi: f64 = 0;
+        for (shades[0..n]) |p| {
+            const x = color[@as(usize, own[p]) * CH + ch];
+            lo = @min(lo, x);
+            hi = @max(hi, x);
+        }
+        v.* = (lo + hi) / 2;
+    }
+    var start = [_]u32{0} ** (RINGS + 1);
+    for (shades[0..n], 0..) |p, k| {
+        const r = @min(RINGS - 1, @as(usize, @intFromFloat(@sqrt(toAnchor(@as(usize, own[p]), &mid)) * 4 + 1e-9)));
+        ring[k] = @intCast(r);
+        start[RINGS - 1 - r + 1] += 1;
+    }
+    var k: usize = 0;
+    while (k < RINGS) : (k += 1) start[k + 1] += start[k];
+    k = 0;
+    while (k < n) : (k += 1) {
+        const at = &start[RINGS - 1 - ring[k]];
+        ringed[at.*] = @intCast(k);
+        at.* += 1;
+    }
+    const reach = struct { // no pair of these two rings is farther (squared)
+        fn of(a: u32, b: u32) f64 {
+            return sq(@as(f64, @floatFromInt(@as(u32, ring[a]) + ring[b] + 2)) / 4);
+        }
+    }.of;
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        const x = ringed[i];
+        if (reach(x, ringed[0]) < far.d) break;
+        for (ringed[0..i]) |y| {
+            if (reach(x, y) < far.d) break;
+            const d = dist2(&color, @as(usize, own[shades[x]]), &color, @as(usize, own[shades[y]]));
+            if (d < far.d) continue;
+            const a: usize = shades[@min(x, y)];
+            const b: usize = shades[@max(x, y)];
+            if (d > far.d or a < far.a or (a == far.a and b < far.b)) far = .{ .a = a, .b = b, .d = d };
+        }
+    }
+    return far;
 }
 
 // Overlap pixels are grouped by the neighbour cell they lie in, up to five
@@ -795,21 +895,10 @@ export fn pass1Rows(count: u32) u32 {
                 // ones. If the gap is clear, the anchor becomes the median of
                 // the larger side.
                 if (kn >= 4) {
-                    var da: usize = 0;
-                    var db: usize = 0;
-                    var dmax: f64 = -1;
-                    a2 = 0;
-                    while (a2 < kn) : (a2 += 1) {
-                        var b2: usize = a2 + 1;
-                        while (b2 < kn) : (b2 += 1) {
-                            const d = dist2(&color, @as(usize, own[a2]), &color, @as(usize, own[b2]));
-                            if (d > dmax) {
-                                dmax = d;
-                                da = a2;
-                                db = b2;
-                            }
-                        }
-                    }
+                    const far = farthest(kn);
+                    const da = far.a;
+                    const db = far.b;
+                    const dmax = far.d;
                     // splitting only makes sense when the ends differ by more than the tolerance
                     if (dmax > 4 * n2c) {
                         const pa = @as(usize, own[da]);
@@ -826,16 +915,10 @@ export fn pass1Rows(count: u32) u32 {
                             const pq = @as(usize, own[a2]);
                             med_buf[a2] = along(pq, pa, &axis);
                         }
+                        inOrder(kn);
                         var iq: usize = 1;
-                        while (iq < kn) : (iq += 1) {
-                            const v = med_buf[iq];
-                            var jq = iq;
-                            while (jq > 0 and med_buf[jq - 1] > v) : (jq -= 1) med_buf[jq] = med_buf[jq - 1];
-                            med_buf[jq] = v;
-                        }
                         var cut: f64 = 0;
                         var gap: f64 = -1;
-                        iq = 1;
                         while (iq < kn) : (iq += 1) {
                             const pr = med_buf[iq] - med_buf[iq - 1];
                             if (pr > gap) {
@@ -868,7 +951,7 @@ export fn pass1Rows(count: u32) u32 {
                                         med_buf[nq] = color[pq * CH + ch];
                                         nq += 1;
                                     }
-                                    anchor[ch] = median(nq);
+                                    anchor[ch] = middle(nq);
                                 }
                                 // the middle pixel landed on the losing side: the cell is broken
                                 const dt = toAnchor(mid, &anchor);
@@ -888,7 +971,7 @@ export fn pass1Rows(count: u32) u32 {
                     while (ch < CH) : (ch += 1) {
                         var b2: usize = 0;
                         while (b2 < kn) : (b2 += 1) med_buf[b2] = color[@as(usize, own[b2]) * CH + ch];
-                        med[ch] = median(kn);
+                        med[ch] = middle(kn);
                     }
                     anchor = med;
                     var best: usize = kn;
@@ -896,6 +979,10 @@ export fn pass1Rows(count: u32) u32 {
                     a2 = 0;
                     while (a2 < kn) : (a2 += 1) {
                         const pa = @as(usize, own[a2]);
+                        // Its look-alike is looked for only if it would win:
+                        // most pixels are farther than the best one already.
+                        const d = toAnchor(pa, &med);
+                        if (d >= best_d) continue;
                         var backed: usize = 0;
                         var b2: usize = 0;
                         while (b2 < kn) : (b2 += 1) {
@@ -906,11 +993,8 @@ export fn pass1Rows(count: u32) u32 {
                             }
                         }
                         if (backed == 0) continue;
-                        const d = toAnchor(pa, &med);
-                        if (d < best_d) {
-                            best_d = d;
-                            best = pa;
-                        }
+                        best_d = d;
+                        best = pa;
                     }
                     if (best != kn) anchor = .{ color[best * CH], color[best * CH + 1], color[best * CH + 2], color[best * CH + 3] };
                     bit = 1;
@@ -1004,7 +1088,7 @@ export fn pass1Rows(count: u32) u32 {
                 while (ch3 < CH) : (ch3 += 1) {
                     var b3: usize = 0;
                     while (b3 < kn) : (b3 += 1) med_buf[b3] = color[@as(usize, own[b3]) * CH + ch3];
-                    ground[ch3] = median(kn);
+                    ground[ch3] = middle(kn);
                 }
                 peakD = -1;
                 var a3: usize = 0;
@@ -1047,7 +1131,7 @@ export fn pass1Rows(count: u32) u32 {
                     }
                 }
                 // neighbours differ by twice a pixel's own spread: 16 spreads = 8 such
-                if (np >= 4) bar = @max(bar, 8 * median(np));
+                if (np >= 4) bar = @max(bar, 8 * middle(np));
                 if (peakD <= bar) loud = false;
             }
             if (loud) {

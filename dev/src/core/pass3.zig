@@ -143,11 +143,72 @@ const Pass = struct {
     nnb: [*]u32 = undefined,
     moved: [*]u32 = undefined,
     assigned: [*]u8 = undefined,
+    living: [*]u32 = undefined, // the paints not absorbed, their numbers going up
+    beside: [*]u32 = undefined, // the last cluster (+1) a paint was seen beside
+    mate: [*]u32 = undefined, // see PAIRS
+    mate_cost: [*]f64 = undefined,
+    paired: bool = false,
     n_paints: usize = 0,
     alive: usize = 0,
     q: usize = 0,
 };
 var T: Pass = .{};
+
+// PAIRS — for the palette limit. Which two paints are the cheapest to merge
+// was asked of every pair anew for every cluster that found no paint. But one
+// cluster changes one paint: every other pair costs what it did. So each paint
+// keeps its MATE — the paint of a higher number it is cheapest to merge with —
+// and a changed paint is asked about alone. Of equal costs the first pair in
+// the order of numbers wins, as in a search through all of them.
+const NONE: u32 = 0xffffffff;
+
+fn mergeCost(a: usize, b: usize) f64 {
+    var dS: f64 = 0;
+    var dT: f64 = 0;
+    const wa = T.pweight[a];
+    const wb = T.pweight[b];
+    split(T.psum[a * CH] / wa, T.psum[a * CH + 1] / wa, T.psum[a * CH + 2] / wa,
+        T.psum[b * CH] / wb, T.psum[b * CH + 1] / wb, T.psum[b * CH + 2] / wb, &dS, &dT);
+    const dA = dAlpha(T.psum[a * CH + 3] / wa, T.psum[b * CH + 3] / wb);
+    return @min(wa, wb) * @sqrt(dS * dS + dT * dT + dA * dA);
+}
+
+/// The mate of the paint at place `at` among the living, found anew.
+fn findMate(at: usize, alive: usize) void {
+    const a = T.living[at];
+    var cost: f64 = 1e30;
+    var mate: u32 = NONE;
+    for (T.living[at + 1 .. alive]) |b| {
+        const d = mergeCost(a, b);
+        if (d < cost) {
+            cost = d;
+            mate = b;
+        }
+    }
+    T.mate[a] = mate;
+    T.mate_cost[a] = cost;
+}
+
+/// Paint x has changed (or come, or gone): only what stands on it is asked.
+fn pairChanged(x: usize, alive: usize) void {
+    if (!T.paired) return;
+    const there = T.pweight[x] > 0;
+    for (T.living[0..alive], 0..) |a, at| {
+        if (a > x) break;
+        if (a == x) {
+            findMate(at, alive);
+            break;
+        }
+        const d = if (there) mergeCost(a, x) else 1e30;
+        if (T.mate[a] == @as(u32, @intCast(x))) {
+            // still the cheapest, or the others are asked too
+            if (d <= T.mate_cost[a]) T.mate_cost[a] = d else findMate(at, alive);
+        } else if (d < T.mate_cost[a] or (d == T.mate_cost[a] and d < 1e30 and x < T.mate[a])) {
+            T.mate[a] = @intCast(x);
+            T.mate_cost[a] = d;
+        }
+    }
+}
 
 /// Begins pass 3: the same arguments as pass3. Returns 1, or 0 — nothing to do.
 export fn pass3Begin(
@@ -299,11 +360,20 @@ export fn pass3Begin(
     const assigned = @as([*]u8, @ptrFromInt(done_a));
     i = 0;
     while (i < gg) : (i += 1) assigned[i] = 0;
+    const lv_a = memory.alloc(gg * 4);
+    const bs_a = memory.alloc(gg * 4);
+    const mt_a = memory.alloc(gg * 4);
+    const mc_a = memory.alloc(gg * 8);
+    if (lv_a == 0 or bs_a == 0 or mt_a == 0 or mc_a == 0) return 0;
+    const beside = @as([*]u32, @ptrFromInt(bs_a));
+    @memset(beside[0..gg], 0);
     T = .{ .label = label, .total = total, .gg = gg, .color = color, .mS = mS, .mT = mT,
         .min_paint = min_paint, .max_paints = max_paints, .out = out, .target = target,
         .size = size, .order = order, .psum = psum, .pweight = pweight,
         .paint_weight = paint_weight, .nbr = nbr, .nnb = nnb, .moved = moved,
-        .assigned = assigned, .n_paints = 0, .alive = 0, .q = 0 };
+        .assigned = assigned, .living = @ptrFromInt(lv_a), .beside = beside,
+        .mate = @ptrFromInt(mt_a), .mate_cost = @ptrFromInt(mc_a), .paired = false,
+        .n_paints = 0, .alive = 0, .q = 0 };
     return 1;
 }
 
@@ -326,6 +396,8 @@ export fn pass3Clusters(count: u32) u32 {
     const nnb = T.nnb;
     const moved = T.moved;
     const assigned = T.assigned;
+    const living = T.living;
+    const beside = T.beside;
     var n_paints = T.n_paints;
     var alive = T.alive;
     var q = T.q;
@@ -383,12 +455,15 @@ export fn pass3Clusters(count: u32) u32 {
                 nb_n += 1;
             }
         }
+        // the paints its laid neighbours went into: marked once, not looked for
+        // through all the neighbours again for every paint
+        for (nbr[g * NB .. g * NB + nnb[g]]) |sg| {
+            if (assigned[sg] == 1) beside[target[sg]] = @intCast(g + 1);
+        }
         var best: usize = n_paints;
         var best_d: f64 = 1e30;
-        var k: usize = 0;
-        while (k < n_paints) : (k += 1) {
+        for (living[0..alive]) |k| { // (the absorbed ones are not among them)
             const w = pweight[k];
-            if (w <= 0) continue; // absorbed into another paint
             var dS: f64 = 0;
             var dT: f64 = 0;
             split(r, gc, b, psum[k * CH] / w, psum[k * CH + 1] / w, psum[k * CH + 2] / w, &dS, &dT);
@@ -410,17 +485,7 @@ export fn pass3Clusters(count: u32) u32 {
                 if (grows) continue;
             }
             // a neighbouring paint is judged stricter: it is a border, not a copy
-            var kf: f64 = 1;
-            {
-                var q3: usize = 0;
-                while (q3 < nnb[g]) : (q3 += 1) {
-                    const sg = @as(usize, nbr[g * NB + q3]);
-                    if (assigned[sg] == 1 and target[sg] == @as(u32, @intCast(k))) {
-                        kf = NEIGHBOUR_STRICTNESS;
-                        break;
-                    }
-                }
-            }
+            const kf: f64 = if (beside[k] == @as(u32, @intCast(g + 1))) NEIGHBOUR_STRICTNESS else 1;
             // "not more than", not "less than": two identical colors differ by
             // zero, and zero fits any threshold.
             const fits = dS <= pY * kf and dT <= pT * kf and dA <= pY * kf;
@@ -437,9 +502,7 @@ export fn pass3Clusters(count: u32) u32 {
         if (best == n_paints and max_paints > 0 and alive >= @as(usize, max_paints)) {
             // cost of pouring in: the closest paint and the distance to it
             var cost_pour: f64 = 1e30;
-            k = 0;
-            while (k < n_paints) : (k += 1) {
-                if (pweight[k] <= 0) continue;
+            for (living[0..alive]) |k| {
                 const w = pweight[k];
                 var dS: f64 = 0;
                 var dT: f64 = 0;
@@ -452,28 +515,20 @@ export fn pass3Clusters(count: u32) u32 {
                     cost_pour = @as(f64, @floatFromInt(size[g])) * d;
                 }
             }
-            // cost of merging the most alike pair
+            // cost of merging the most alike pair (see PAIRS)
+            if (!T.paired) {
+                T.paired = true;
+                var at: usize = 0;
+                while (at < alive) : (at += 1) findMate(at, alive);
+            }
             var pa_k: usize = n_paints;
             var pb_k: usize = n_paints;
             var cost_pair: f64 = 1e30;
-            var k1: usize = 0;
-            while (k1 < n_paints) : (k1 += 1) {
-                if (pweight[k1] <= 0) continue;
-                var k2: usize = k1 + 1;
-                while (k2 < n_paints) : (k2 += 1) {
-                    if (pweight[k2] <= 0) continue;
-                    var dS: f64 = 0;
-                    var dT: f64 = 0;
-                    split(psum[k1 * CH] / pweight[k1], psum[k1 * CH + 1] / pweight[k1], psum[k1 * CH + 2] / pweight[k1],
-                        psum[k2 * CH] / pweight[k2], psum[k2 * CH + 1] / pweight[k2], psum[k2 * CH + 2] / pweight[k2], &dS, &dT);
-                    const dA = dAlpha(psum[k1 * CH + 3] / pweight[k1], psum[k2 * CH + 3] / pweight[k2]);
-                    const d = @sqrt(dS * dS + dT * dT + dA * dA);
-                    const cost = @min(pweight[k1], pweight[k2]) * d;
-                    if (cost < cost_pair) {
-                        cost_pair = cost;
-                        pa_k = k1;
-                        pb_k = k2;
-                    }
+            for (living[0..alive]) |a| {
+                if (T.mate_cost[a] < cost_pair) {
+                    cost_pair = T.mate_cost[a];
+                    pa_k = a;
+                    pb_k = T.mate[a];
                 }
             }
             if (cost_pair < cost_pour and pa_k < n_paints and pb_k < n_paints) {
@@ -485,7 +540,12 @@ export fn pass3Clusters(count: u32) u32 {
                 pweight[heavy] += pweight[light];
                 pweight[light] = 0;
                 moved[light] = @intCast(heavy);
+                var at: usize = 0;
+                while (living[at] != light) at += 1;
+                while (at + 1 < alive) : (at += 1) living[at] = living[at + 1];
                 alive -= 1;
+                pairChanged(light, alive);
+                pairChanged(heavy, alive);
                 best = n_paints; // the newcomer starts its own paint
             }
         }
@@ -498,8 +558,10 @@ export fn pass3Clusters(count: u32) u32 {
             pweight[n_paints] = w_g;
             target[g] = @intCast(n_paints);
             assigned[g] = 1;
+            living[alive] = @intCast(n_paints);
             n_paints += 1;
             alive += 1;
+            pairChanged(n_paints - 1, alive);
         } else {
             psum[best * CH] += r * w_g;
             psum[best * CH + 1] += gc * w_g;
@@ -508,6 +570,7 @@ export fn pass3Clusters(count: u32) u32 {
             pweight[best] += w_g;
             target[g] = @intCast(best);
             assigned[g] = 1;
+            pairChanged(best, alive);
         }
     }
     T.n_paints = n_paints;

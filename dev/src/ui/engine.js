@@ -1801,10 +1801,11 @@ function fieldPrint(where){
   // band worked out at one spacing is no band at another.
   const root=getComputedStyle(document.documentElement);
   const parts=[root.getPropertyValue('--unit'), root.getPropertyValue('--density')];
+  const ofNode=new Map(BUTTONS.map(k=>[k.node, k]));
   for(const gg of where.querySelectorAll(':scope > .group')){
     if(gg.hidden) continue;
     parts.push((gg.dataset.cluster||'')+'['+[...gg.children].filter(x=>!x.hidden)
-      .map(x=>{ const kk=BUTTONS.find(k=>k.node===x); return x.id+':'+(kk ? labelsRow(kk)[0] : x.textContent); }).join(',')+']');
+      .map(x=>{ const kk=ofNode.get(x); return x.id+':'+(kk ? labelsRow(kk)[0] : x.textContent); }).join(',')+']');
   }
   return parts.join('|');
 }
@@ -3589,29 +3590,43 @@ function statusParts(full, seams){
   }
   return pieces.filter(x=>x.text!=='');
 }
-/* The narrowest grouping of parts (their widths) into exactly k lines. Every
-   grouping is tried — there are a handful of parts — and between equally
-   narrow ones the one keeping the reading order wins. A line's parts keep
-   their order; lines are ordered by their first part. */
+/* The narrowest grouping of parts (their widths) into exactly k lines; between
+   equally narrow ones the one keeping the reading order wins. A line's parts
+   keep their order; lines are ordered by their first part.
+   A grouping is followed only while it can still win: a line already wider
+   than the best one found only grows, and too few parts left cannot open the
+   lines still missing. And once nothing could be narrower than the best — no
+   line is narrower than the widest part, nor than an even share of everything
+   — only a grouping in the reading order could still take its place: the
+   others are not followed, and if the best is in that order, it is over. */
 function narrowestLines(ws, joins, k){
   const n=ws.length; let best=null;
-  const line=idx=>idx.reduce((a,i,pos)=>a+ws[i]+(pos<idx.length-1 ? joins[i] : 0),0);
-  const at=Array(n).fill(0);
-  const walk=(i, used)=>{
+  if(n<k) return null;
+  const least=Math.max(...ws, (ws.reduce((a,w)=>a+w, 0)
+    + joins.slice(0, n-1).sort((a,b)=>a-b).slice(0, n-k).reduce((a,w)=>a+w, 0))/k);
+  const lines=[], wide=[];
+  let settled=false, over=false;            // nothing narrower can come; nothing at all can
+  const walk=(i, straight)=>{
     if(i===n){
-      if(used!==k) return;
-      const lines=Array.from({length:k},()=>[]);
-      at.forEach((l,p)=>lines[l].push(p));
-      const wide=Math.max(...lines.map(line));
-      const inOrder=lines.flat().every((p,q)=>p===q);
-      if(!best || wide<best.wide-0.5 || (Math.abs(wide-best.wide)<=0.5 && inOrder && !best.inOrder))
-        best={wide, lines, inOrder};
+      const most=Math.max(...wide), inOrder=lines.flat().every((p,q)=>p===q);
+      if(!best || most<best.wide-0.5 || (Math.abs(most-best.wide)<=0.5 && inOrder && !best.inOrder))
+        best={wide:most, lines:lines.map(l=>[...l]), inOrder};
+      settled = least>=best.wide-0.5; over = settled && best.inOrder;
       return;
     }
     // a part goes into a line already opened, or opens the next one
-    for(let l=0; l<=Math.min(used, k-1); l++){ at[i]=l; walk(i+1, Math.max(used, l+1)); }
+    const mustOpen = n-i===k-lines.length;
+    for(let l=mustOpen ? lines.length : 0; l<=lines.length && l<k && !over; l++){
+      const opens = l===lines.length, was = opens ? 0 : wide[l];
+      const now = opens ? ws[i] : was+joins[lines[l][lines[l].length-1]]+ws[i];
+      const on = straight && l>=lines.length-1;       // still in the reading order
+      if((best && now>best.wide+0.5) || (settled && !on)) continue;
+      if(opens){ lines.push([i]); wide.push(now); } else { lines[l].push(i); wide[l]=now; }
+      walk(i+1, on);
+      if(opens){ lines.pop(); wide.pop(); } else { lines[l].pop(); wide[l]=was; }
+    }
   };
-  walk(0, 0);
+  walk(0, true);
   return best;
 }
 function squeezeStatus(el, oo){
@@ -3836,18 +3851,27 @@ function squeezeLabels(where, level){
 /* Where the clusters lie and where tightness is measured are not always the
    same: the knob field is measured over the whole footer. */
 /* The narrowest width that holds the objects (their widths, in order) in at
-   most n rows, a gap between neighbours in a row. */
-function narrowestSplit(ws, n, gap){
-  const m=ws.length; if(!m) return 0;
-  const span=(a,b)=>{ let ss=gap*(b-a-1); for(let i=a;i<b;i++) ss+=ws[i]; return ss; };
+   most n rows, a gap between neighbours in a row. A row's width is added up
+   on the way: its last object stands, its first one goes back one at a time,
+   and each step adds one width. A row already as wide as the best found ends
+   the way back: further on it only grows. The answer for n rows is built
+   from those for fewer: all of them come at once, [r-1] for r rows. */
+const narrowestSplit=(ws, n, gap)=>narrowestSplits(ws, n, gap)[n-1];
+function narrowestSplits(ws, n, gap){
+  const m=ws.length, all=[]; if(!m) return Array(n).fill(0);
   let prev=Array(m+1).fill(Infinity); prev[0]=0;
   let best=Infinity;
   for(let r=1; r<=n; r++){
     const cur=Array(m+1).fill(Infinity); cur[0]=0;
-    for(let i=1;i<=m;i++) for(let j=0;j<i;j++) cur[i]=Math.min(cur[i], Math.max(prev[j], span(j,i)));
-    best=Math.min(best, cur[m]); prev=cur;
+    for(let i=1;i<=m;i++) for(let j=i-1, sum=0; j>=0; j--){
+      sum+=ws[j];
+      const row=sum+gap*(i-j-1);
+      if(row>=cur[i]) break;
+      cur[i]=Math.min(cur[i], Math.max(prev[j], row));
+    }
+    best=Math.min(best, cur[m]); prev=cur; all.push(best);
   }
-  return best;
+  return all;
 }
 var measuresEpoch=0;     // goes up when what was measured is no measure any more (a new font)
 var layoutSerial=0;      // goes up with every field laid out: what was measured before is old
@@ -4036,15 +4060,21 @@ function packClusters(where, shelf){
   const had = where._measured && where._measured.print===print && where._measured.levels.length===depth+1
               && where._measured.levels.every(l=>l.length===clusters.length) ? where._measured.levels : null;
   const measured=[];
+  // The folds follow from the measures, the dividers and how many objects a
+  // group has: the same — they are taken as they were worked out.
+  const foldsFor=[dw, fieldGap, mx_, ...clusters.map(gg=>gg.childElementCount)].join('|');
+  const hadFolds = had && where._measured.foldsFor===foldsFor ? where._measured.folds : null;
   const dataAt=ss=>takeData((had || measured)[ss]);
   for(let ss=0; ss<=depth; ss++){
     // Level zero is a level too: labels must be RESTORED, or a button squeezed
     // once would stay "Grid" on a wide screen.
     if(had) takeData(had[ss]);
     else { squeezeLabels(where, ss); measure(); measured.push(keepData()); }
+    if(hadFolds){ levels.push(hadFolds[ss]); continue; }
+    const splits=new Map(clusters.map(gg=>[gg, narrowestSplits(inOrder.get(gg)||[], gg.childElementCount, gapIn.get(gg))]));
     const widthAt=(gg,k)=>{
       const kk=Math.min(k, gg.childElementCount);
-      return kk<=1 ? toLine.get(gg) : Math.max(most.get(gg), narrowestSplit(inOrder.get(gg)||[], kk, gapIn.get(gg)));
+      return kk<=1 ? toLine.get(gg) : Math.max(most.get(gg), splits.get(gg)[kk-1]);
     };
     const heightAt=(gg,k)=>{
       const ws=inOrder.get(gg)||[], hs=heights.get(gg)||[], cap=widthAt(gg,k)+0.5, gap=gapIn.get(gg);
@@ -4064,6 +4094,7 @@ function packClusters(where, shelf){
     levels.push(folds);
   }
   if(!had) where._measured={print, levels:measured};
+  if(!hadFolds) Object.assign(where._measured, {foldsFor, folds:levels, baked:null});
   // A fold (level ss, nn rows) in a room P: its height, whether it keeps one
   // band, and how its groups wrap into lines (the page wraps them so).
   const foldOf=(ss,nn,P)=>{
@@ -4135,58 +4166,65 @@ function packClusters(where, shelf){
     }
     return best;
   };
-  const best=decide(place);
-  /* DECIDED BEFORE SHOWN: a shelf that rolls (rolls) is asked with the
-     height the chosen fold would have. One row — a ROLLED field is one row
-     that scrolls: nothing folds, no label is shortened; it is never shown
-     tall first. */
-  const rolled=!!(best && shelf._rollDecide && shelf._rollDecide(best.hh+pads));
-  /* THE BAND: the rooms about this one where the same would be decided —
-     the same fold, the same wraps, rolled or not — worked out from the data
-     above, nothing laid out. Its edges are the TRIGGERS: a room past one
-     lays this field out anew; within it nothing is asked. The window's
-     height is a trigger of a rolling shelf too: its band of heights. */
-  const keyAt=P=>{
-    const b=decide(P);
-    if(b && shelf._rollWould && shelf._rollWould(b.hh+pads)) return 'rolled';
-    return b ? b.ss+'/'+b.nn+'/'+(b.one ? 'one' : b.lines) : '-';
-  };
-  /* ITS EDGES ARE KNOWN, NOT LOOKED FOR. A room enters a decision in two
-     ways only: do all the groups with the shelf's other objects stand in one
-     row, and where does a line of groups break. Both are a run of groups'
-     widths against the room — so the decision can change only at the rooms
-     that are exactly such a run (and at those plus a bar, for a fold that
-     pays for one). These rooms are listed from the data; between two
-     neighbours of the list the decision is one. The band is the stretch of
-     the list about the room of now where the decision stays what it is.
+  /* EVERY BAND AT ONCE — BAKED. The rooms where the decision can change are
+     KNOWN, not looked for. A room enters a decision in two ways only: do all
+     the groups with the shelf's other objects stand in one row, and where
+     does a line of groups break. Both are a run of groups' widths against
+     the room — so the decision can change only at the rooms that are exactly
+     such a run (and at those plus a bar, for a fold that pays for one).
+     These rooms are listed from the data; between two neighbours of the list
+     the decision is one, and a room inside the stretch speaks for the whole
+     of it. So the decision of every stretch is worked out once for the
+     content and kept with its measures: a room past an edge takes the next
+     stretch, nothing is worked out again. Another content, other neighbours
+     on the shelf, another height it scrolls at: baked anew.
      THE BAR'S EDGE ONLY FOR WHO PAYS IT. A fold that scrolls is worked out
      in the room less the bar, so its run stands a bar further: r + bar. Only
      a fold that does scroll at that room has that edge; a fold that stands
      there without a bar has its run at r alone. (Where a fold starts or stops
      scrolling, its height changes — at a run of its own: listed already.) */
-  const key=keyAt(place);
-  let lo=0, hi=Infinity;
-  if(!(key==='rolled' && shelf._rollChosen && shelf._rollChosen())){
+  const bake=()=>{
     const all=new Set(), sep=dw+2*fieldGap;
     levels.forEach((folds,ss)=>{ for(let nn=1; nn<=mx_; nn++){
       const {Wg, fieldOne}=folds[nn], runs=[fieldOne+rowForm.w-0.5, fieldOne+colForm.w-0.5];
       for(let i=0;i<G;i++){ let w=Wg[i]; for(let j=i+1;j<G;j++){ w+=sep+Wg[j]; runs.push(w-0.5); } }
       for(const r of runs){
         all.add(r);
-        if(foldOf(ss,nn,r+barW).hh+pads > limit+0.5) all.add(r+barW);
+        if(limit<Infinity && foldOf(ss,nn,r+barW).hh+pads > limit+0.5) all.add(r+barW);
       }
     } });
-    const edges=[...all].filter(r=>r>0).sort((a,b)=>a-b);
-    // The stretch the room of now lies in: from edges[at-1] up to edges[at].
-    let at=0; while(at<edges.length && edges[at]<=place) at++;
-    // A room inside each stretch speaks for the whole of it.
-    const inside=k=>((k>0 ? edges[k-1] : edges[0]-2)+(k<edges.length ? edges[k] : edges[edges.length-1]+2))/2;
-    if(edges.length){
-      let k=at; while(k>0 && keyAt(inside(k-1))===key) k--;
-      lo = k>0 ? edges[k-1] : 0;
-      k=at; while(k<edges.length && keyAt(inside(k+1))===key) k++;
-      hi = k<edges.length ? edges[k] : Infinity;
-    }
+    const edges=[...all].filter(r=>r>0).sort((a,b)=>a-b), last=edges.length;
+    const inside=k=>!last ? place : ((k>0 ? edges[k-1] : edges[0]-2)+(k<last ? edges[k] : edges[last-1]+2))/2;
+    return {edges, chosen:Array.from({length:last+1}, (_,k)=>decide(inside(k)))};
+  };
+  const bakedFor=[barW, limit, pads, gapSize, fieldRowGap, !!stacker, rowForm.w, rowForm.h, colForm.w, colForm.h].join('|');
+  if(!where._measured.baked || where._measured.baked.key!==bakedFor) where._measured.baked={key:bakedFor, ...bake()};
+  const {edges, chosen}=where._measured.baked;
+  // The stretch the room of now lies in: from edges[at-1] up to edges[at].
+  let at=0;
+  for(let to=edges.length; at<to; ){ const mid=(at+to)>>1; if(edges[mid]<=place) at=mid+1; else to=mid; }
+  const best=chosen[at];
+  /* DECIDED BEFORE SHOWN: a shelf that rolls (rolls) is asked with the
+     height the chosen fold would have. One row — a ROLLED field is one row
+     that scrolls: nothing folds, no label is shortened; it is never shown
+     tall first. */
+  const rolled=!!(best && shelf._rollDecide && shelf._rollDecide(best.hh+pads));
+  /* THE BAND: the rooms about this one where the same is decided — the same
+     fold, the same wraps, rolled or not: the stretches side by side with one
+     decision. Its edges are the TRIGGERS: a room past one lays this field
+     out anew; within it nothing is asked. The window's height is a trigger
+     of a rolling shelf too: its band of heights. */
+  const keyOf=b=>{
+    if(b && shelf._rollWould && shelf._rollWould(b.hh+pads)) return 'rolled';
+    return b ? b.ss+'/'+b.nn+'/'+(b.one ? 'one' : b.lines) : '-';
+  };
+  const key=keyOf(best);
+  let lo=0, hi=Infinity;
+  if(!(key==='rolled' && shelf._rollChosen && shelf._rollChosen())){
+    let k=at; while(k>0 && keyOf(chosen[k-1])===key) k--;
+    lo = k>0 ? edges[k-1] : 0;
+    k=at; while(k<edges.length && keyOf(chosen[k+1])===key) k++;
+    hi = k<edges.length ? edges[k] : Infinity;
   }
   const [hLo, hHi] = best && shelf._rollBand ? shelf._rollBand(best.hh+pads) : [0, Infinity];
   BANDS.set(where, {shelf, lo, hi, hLo, hHi});
